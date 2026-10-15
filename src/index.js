@@ -3,12 +3,14 @@ import cors from 'cors';
 import helmet from 'helmet';
 import { assertDatabase } from './db.js';
 import { HttpError } from './http.js';
+import { recordSystemAlert } from './alerts.js';
 import authRoutes from './routes/auth.js';
 import patientRoutes from './routes/patients.js';
 import appointmentRoutes from './routes/appointments.js';
 import clinicalRoutes from './routes/clinical.js';
 import operationsRoutes from './routes/operations.js';
 import platformRoutes from './routes/platform.js';
+import financeRoutes from './routes/finance.js';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -45,10 +47,14 @@ app.use('/api/appointments', appointmentRoutes);
 app.use('/api', clinicalRoutes);
 app.use('/api', operationsRoutes);
 app.use('/api', platformRoutes);
+app.use('/api', financeRoutes);
 
-app.use((error, _req, res, _next) => {
+app.use((error, req, res, _next) => {
   const status = error.status || (error.code === '23505' ? 409 : error.code === '23503' ? 400 : 500);
-  if (status >= 500) console.error(error);
+  if (status >= 500) {
+    console.error(error);
+    recordSystemAlert(req.user?.organizationId, 'System error', 'Something went wrong while saving that change.');
+  }
   const message = status === 409
     ? 'That record already exists.'
     : status >= 500

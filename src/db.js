@@ -24,7 +24,7 @@ function connectionStringFor(connectionString) {
 const warmed = new WeakSet();
 
 function makePool(connectionString) {
-  return new pg.Pool({
+  const pool = new pg.Pool({
     connectionString: connectionStringFor(connectionString),
     ssl,
     max: 5,
@@ -32,6 +32,10 @@ function makePool(connectionString) {
     connectionTimeoutMillis: 10000,
     keepAlive: true
   });
+  pool.on('error', (error) => {
+    console.error('Idle database connection dropped.', error.message);
+  });
+  return pool;
 }
 
 async function warm(client) {

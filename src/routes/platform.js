@@ -2,9 +2,10 @@ import { Router } from 'express';
 import { q, tx } from '../db.js';
 import { BACKUP_TABLES, PERMISSIONS, ROLE_NAMES } from '../catalog.js';
 import { asyncRoute, HttpError, assertPasswordPolicy } from '../http.js';
-import { hashPassword, requireAuth, requirePermission } from '../auth.js';
+import { forgetAuth, hashPassword, requireAny, requireAuth, requirePermission } from '../auth.js';
 import { assertClinic, assertDepartment, audit, guardSubscription, requireOrg } from '../scope.js';
 import { adminQuery } from '../db.js';
+import { allowsTrigger, loadPreferences, syncAlerts } from '../alerts.js';
 
 const router = Router();
 router.use(requireAuth);
@@ -63,7 +64,7 @@ router.get('/dashboard', requirePermission('reports.read'), asyncRoute(async (re
           ORDER BY a.starts_at LIMIT 12
        ) s) AS schedule,
        (SELECT COALESCE(json_agg(e ORDER BY e.expiry_on), '[]'::json) FROM (
-          SELECT m.name, b.batch_no, b.expiry_on, b.quantity
+          SELECT m.name, b.batch_no, to_char(b.expiry_on, 'YYYY-MM-DD') AS expiry_on, b.quantity
           FROM stock_batches b JOIN medicines m ON m.id = b.medicine_id
           WHERE b.organization_id = $1 AND b.quantity > 0 AND b.expiry_on < CURRENT_DATE + 90
           ORDER BY b.expiry_on LIMIT 6
@@ -126,6 +127,99 @@ router.get('/dashboard', requirePermission('reports.read'), asyncRoute(async (re
     hours: row.hours,
     statusMix: row.status_mix,
     categories: row.categories
+  });
+}));
+
+router.get('/dashboard/doctor', requirePermission('reports.read'), asyncRoute(async (req, res) => {
+  if (req.user.roleKey !== 'doctor') throw new HttpError(403, 'This desk is for a doctor.');
+  const org = requireOrg(req);
+  const doctorId = req.user.id;
+  const clinic = req.clinicId || null;
+  const params = [org, doctorId, clinic];
+  const [queue, upcoming, seen, followUps, labs, notices] = await Promise.all([
+    q(req, `SELECT a.id, a.patient_id, a.starts_at, a.status, a.queue_status, a.token_number, a.reason, a.appointment_type,
+              p.first_name, p.last_name, p.mrn
+       FROM appointments a
+       JOIN patients p ON p.id = a.patient_id
+       WHERE a.organization_id = $1 AND a.doctor_id = $2
+         AND ($3::uuid IS NULL OR a.clinic_id = $3)
+         AND (a.starts_at AT TIME ZONE 'Asia/Muscat')::date = (now() AT TIME ZONE 'Asia/Muscat')::date
+         AND (a.status IN ('checked_in', 'in_consult') OR a.queue_status IN ('waiting', 'called'))
+       ORDER BY a.token_number NULLS LAST, a.starts_at`, params),
+    q(req, `SELECT a.id, a.patient_id, a.starts_at, a.status, a.reason, a.appointment_type, a.visit_type,
+              p.first_name, p.last_name, p.mrn
+       FROM appointments a
+       JOIN patients p ON p.id = a.patient_id
+       WHERE a.organization_id = $1 AND a.doctor_id = $2
+         AND ($3::uuid IS NULL OR a.clinic_id = $3)
+         AND a.starts_at >= now()
+         AND a.status IN ('scheduled', 'confirmed')
+       ORDER BY a.starts_at
+       LIMIT 8`, params),
+    q(req, `SELECT a.id, a.patient_id, a.starts_at, a.reason, p.first_name, p.last_name, p.mrn
+       FROM appointments a
+       JOIN patients p ON p.id = a.patient_id
+       WHERE a.organization_id = $1 AND a.doctor_id = $2
+         AND ($3::uuid IS NULL OR a.clinic_id = $3)
+         AND a.status = 'completed'
+         AND (a.starts_at AT TIME ZONE 'Asia/Muscat')::date = (now() AT TIME ZONE 'Asia/Muscat')::date
+       ORDER BY a.starts_at DESC`, params),
+    q(req, `SELECT e.id, e.patient_id, to_char(e.follow_up_on, 'YYYY-MM-DD') AS follow_up_on, e.diagnosis,
+              p.first_name, p.last_name, p.mrn
+       FROM encounters e
+       JOIN patients p ON p.id = e.patient_id
+       WHERE e.organization_id = $1 AND e.doctor_id = $2
+         AND ($3::uuid IS NULL OR e.clinic_id = $3)
+         AND e.follow_up_on >= (now() AT TIME ZONE 'Asia/Muscat')::date
+         AND e.follow_up_on <= (now() AT TIME ZONE 'Asia/Muscat')::date + 7
+       ORDER BY e.follow_up_on`, params),
+    q(req, `SELECT o.id, o.patient_id, t.name, i.flag, i.critical, i.result_value, i.result_unit,
+              p.first_name, p.last_name, p.mrn, o.reviewed_at
+       FROM lab_orders o
+       JOIN patients p ON p.id = o.patient_id
+       JOIN lab_order_items i ON i.lab_order_id = o.id
+       JOIN lab_tests t ON t.id = i.lab_test_id
+       WHERE o.organization_id = $1 AND o.doctor_id = $2
+         AND ($3::uuid IS NULL OR o.clinic_id = $3)
+         AND o.uploaded_at IS NOT NULL
+         AND (o.reviewed_at IS NULL OR (i.critical = true AND i.acknowledged_at IS NULL))
+       ORDER BY i.critical DESC, o.uploaded_at DESC
+       LIMIT 8`, params),
+    q(req, `SELECT id, title, body, trigger_key, patient_id, created_at
+       FROM notifications
+       WHERE organization_id = $1 AND user_id = $2 AND channel = 'in_app' AND read_at IS NULL
+       ORDER BY created_at DESC
+       LIMIT 8`, [org, doctorId])
+  ]);
+  const alerts = [
+    ...labs.rows.map((row) => ({
+      kind: row.critical ? 'critical' : 'lab',
+      title: row.critical ? 'Critical lab result' : 'Lab result to review',
+      body: `${row.first_name} ${row.last_name} · ${row.name} ${row.result_value || ''} ${row.result_unit || ''} (${row.flag || 'unflagged'})`.replace(/\s+/g, ' ').trim(),
+      patientId: row.patient_id
+    })),
+    ...followUps.rows.map((row) => ({
+      kind: 'followup',
+      title: 'Follow-up due',
+      body: `${row.first_name} ${row.last_name} · ${row.follow_up_on}${row.diagnosis ? ` · ${row.diagnosis}` : ''}`,
+      patientId: row.patient_id
+    })),
+    ...notices.rows.map((row) => ({
+      kind: 'notice',
+      title: row.title,
+      body: row.body,
+      patientId: row.patient_id
+    }))
+  ];
+  res.json({
+    waiting: queue.rows.filter((row) => row.status === 'checked_in' || row.queue_status === 'waiting').length,
+    inConsult: queue.rows.filter((row) => row.status === 'in_consult' || row.queue_status === 'called').length,
+    seenToday: seen.rows.length,
+    upcomingCount: upcoming.rows.length,
+    queue: queue.rows,
+    upcoming: upcoming.rows,
+    seen: seen.rows,
+    alerts
   });
 }));
 
@@ -222,17 +316,27 @@ router.post('/subscription', requirePermission('settings.manage'), asyncRoute(as
 router.patch('/organization', requirePermission('settings.manage'), asyncRoute(async (req, res) => {
   const org = req.user.organizationId;
   const body = req.body || {};
+  const logo = body.logoUrl;
+  if (typeof logo === 'string' && logo.length) {
+    const dataUrl = /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(logo);
+    const remote = /^https?:\/\//i.test(logo);
+    if (!dataUrl && !remote) throw new HttpError(400, 'Upload a PNG, JPEG, or WebP logo.');
+    if (logo.length > 2800000) throw new HttpError(400, 'Logo must be 2 MB or smaller.');
+  }
   const { rows } = await q(
     req,
     `UPDATE organizations
-     SET name = COALESCE($2, name), legal_name = COALESCE($3, legal_name), logo_url = COALESCE($4, logo_url),
+     SET name = COALESCE($2, name), legal_name = COALESCE($3, legal_name),
+         logo_url = CASE WHEN $4::text IS NULL THEN logo_url WHEN $4 = '' THEN NULL ELSE $4 END,
          primary_color = COALESCE($5, primary_color), accent_color = COALESCE($6, accent_color),
          email = COALESCE($7, email), phone = COALESCE($8, phone), address = COALESCE($9, address),
          city = COALESCE($10, city), country = COALESCE($11, country), website = COALESCE($12, website),
          settings = settings || COALESCE($13::jsonb, '{}'::jsonb)
      WHERE id = $1 RETURNING *`,
-    [org, body.name || null, body.legalName || null, body.logoUrl || null, body.primaryColor || null, body.accentColor || null, body.email || null, body.phone || null, body.address || null, body.city || null, body.country || null, body.website || null, JSON.stringify(body.settings || {})]
+    [org, body.name || null, body.legalName || null, logo ?? null, body.primaryColor || null, body.accentColor || null, body.email || null, body.phone || null, body.address || null, body.city || null, body.country || null, body.website || null, JSON.stringify(body.settings || {})]
   );
+  const header = req.get('authorization') || '';
+  forgetAuth(header.startsWith('Bearer ') ? header.slice(7) : '');
   res.json({ organization: rows[0] });
 }));
 
@@ -240,7 +344,12 @@ router.get('/facilities', requirePermission('clinics.manage'), asyncRoute(async 
   const org = requireOrg(req);
   const [clinics, departments, rooms, wards, beds, services, prices, hours, holidays] = await Promise.all([
     q(req, `SELECT * FROM clinics WHERE organization_id = $1 ORDER BY is_primary DESC, name`, [org]),
-    q(req, `SELECT d.*, c.name AS clinic_name FROM departments d JOIN clinics c ON c.id = d.clinic_id WHERE d.organization_id = $1`, [org]),
+    q(req, `SELECT d.*, c.name AS clinic_name, p.name AS parent_name
+            FROM departments d
+            JOIN clinics c ON c.id = d.clinic_id
+            LEFT JOIN departments p ON p.id = d.parent_id
+            WHERE d.organization_id = $1
+            ORDER BY c.name, d.name`, [org]),
     q(req, `SELECT * FROM rooms WHERE organization_id = $1 ORDER BY name`, [org]),
     q(req, `SELECT * FROM wards WHERE organization_id = $1 ORDER BY name`, [org]),
     q(req, `SELECT b.*, w.name AS ward_name FROM beds b JOIN wards w ON w.id = b.ward_id WHERE b.organization_id = $1`, [org]),
@@ -280,13 +389,52 @@ router.post('/clinics', requirePermission('clinics.manage'), asyncRoute(async (r
 
 router.post('/departments', requirePermission('clinics.manage'), asyncRoute(async (req, res) => {
   const org = requireOrg(req);
+  const name = String(req.body?.name || '').trim();
+  if (!name) throw new HttpError(400, 'Department name is required.');
   assertClinic(req, req.body?.clinicId);
+  if (req.body?.parentId) await assertDepartmentParent(req, org, req.body.clinicId, null, req.body.parentId);
+  const code = String(req.body?.code || name.slice(0, 4)).trim().toUpperCase();
   const { rows } = await q(
     req,
-    `INSERT INTO departments (organization_id, clinic_id, name, code) VALUES ($1,$2,$3,$4) RETURNING *`,
-    [org, req.body.clinicId, req.body.name, req.body.code || req.body.name.slice(0, 4).toUpperCase()]
+    `INSERT INTO departments (organization_id, clinic_id, name, code, parent_id) VALUES ($1,$2,$3,$4,$5) RETURNING *`,
+    [org, req.body.clinicId, name, code, req.body.parentId || null]
   );
   res.status(201).json({ department: rows[0] });
+}));
+
+router.patch('/departments/:id', requirePermission('clinics.manage'), asyncRoute(async (req, res) => {
+  const org = requireOrg(req);
+  const name = String(req.body?.name || '').trim();
+  if (!name) throw new HttpError(400, 'Department name is required.');
+  const current = await q(req, `SELECT * FROM departments WHERE organization_id = $1 AND id = $2`, [org, req.params.id]);
+  if (!current.rowCount) throw new HttpError(404, 'Department not found.');
+  const clinicId = req.body?.clinicId || current.rows[0].clinic_id;
+  assertClinic(req, clinicId);
+  const parentId = req.body?.parentId || null;
+  if (parentId) await assertDepartmentParent(req, org, clinicId, req.params.id, parentId);
+  const code = String(req.body?.code || current.rows[0].code).trim().toUpperCase();
+  const { rows } = await q(
+    req,
+    `UPDATE departments SET name = $3, code = $4, clinic_id = $5, parent_id = $6
+     WHERE organization_id = $1 AND id = $2 RETURNING *`,
+    [org, req.params.id, name, code, clinicId, parentId]
+  );
+  res.json({ department: rows[0] });
+}));
+
+router.delete('/departments/:id', requirePermission('clinics.manage'), asyncRoute(async (req, res) => {
+  const org = requireOrg(req);
+  const [children, rooms, staff] = await Promise.all([
+    q(req, `SELECT count(*)::int AS n FROM departments WHERE organization_id = $1 AND parent_id = $2`, [org, req.params.id]),
+    q(req, `SELECT count(*)::int AS n FROM rooms WHERE organization_id = $1 AND department_id = $2`, [org, req.params.id]),
+    q(req, `SELECT count(*)::int AS n FROM user_departments WHERE organization_id = $1 AND department_id = $2`, [org, req.params.id])
+  ]);
+  if (children.rows[0].n) throw new HttpError(400, 'Move or remove the teams under this department first.');
+  if (rooms.rows[0].n) throw new HttpError(400, 'Rooms still use this department.');
+  if (staff.rows[0].n) throw new HttpError(400, 'Staff are still assigned to this department.');
+  const { rowCount } = await q(req, `DELETE FROM departments WHERE organization_id = $1 AND id = $2`, [org, req.params.id]);
+  if (!rowCount) throw new HttpError(404, 'Department not found.');
+  res.json({ ok: true });
 }));
 
 router.post('/rooms', requirePermission('clinics.manage'), asyncRoute(async (req, res) => {
@@ -324,12 +472,35 @@ router.post('/wards', requirePermission('clinics.manage'), asyncRoute(async (req
 
 router.post('/services', requirePermission('clinics.manage'), asyncRoute(async (req, res) => {
   const org = requireOrg(req);
+  if (!String(req.body?.name || '').trim()) throw new HttpError(400, 'Service name is required.');
   const { rows } = await q(
     req,
     `INSERT INTO services (organization_id, name, category, base_price, duration_minutes) VALUES ($1,$2,$3,$4,$5) RETURNING *`,
     [org, req.body.name, req.body.category || 'procedure', Number(req.body.price || 0), Number(req.body.durationMinutes || 20)]
   );
   res.status(201).json({ service: rows[0] });
+}));
+
+router.patch('/services/:id', requirePermission('clinics.manage'), asyncRoute(async (req, res) => {
+  const org = requireOrg(req);
+  const name = String(req.body?.name || '').trim();
+  if (!name) throw new HttpError(400, 'Service name is required.');
+  const { rows } = await q(
+    req,
+    `UPDATE services
+     SET name = $3, category = $4, base_price = $5, duration_minutes = $6, active = COALESCE($7, active)
+     WHERE organization_id = $1 AND id = $2 RETURNING *`,
+    [org, req.params.id, name, req.body.category || 'procedure', Number(req.body.price || 0), Number(req.body.durationMinutes || 20), req.body.active ?? null]
+  );
+  if (!rows[0]) throw new HttpError(404, 'Service not found.');
+  res.json({ service: rows[0] });
+}));
+
+router.delete('/services/:id', requirePermission('clinics.manage'), asyncRoute(async (req, res) => {
+  const org = requireOrg(req);
+  const { rowCount } = await q(req, `DELETE FROM services WHERE organization_id = $1 AND id = $2`, [org, req.params.id]);
+  if (!rowCount) throw new HttpError(404, 'Service not found.');
+  res.json({ ok: true });
 }));
 
 router.post('/service-prices', requirePermission('clinics.manage'), asyncRoute(async (req, res) => {
@@ -423,7 +594,8 @@ router.get('/users', requirePermission('users.manage'), asyncRoute(async (req, r
   const users = await q(
     req,
     `SELECT u.id, u.full_name, u.email, u.phone, u.status, u.mfa_enabled, u.last_login_at, u.clinic_id,
-            r.id AS role_id, r.key AS role_key, r.name AS role_name
+            r.id AS role_id, r.key AS role_key, r.name AS role_name,
+            COALESCE((SELECT json_agg(ud.department_id) FROM user_departments ud WHERE ud.user_id = u.id), '[]') AS department_ids
      FROM users u JOIN roles r ON r.id = u.role_id
      WHERE u.organization_id = $1 ORDER BY u.full_name`,
     [org]
@@ -466,11 +638,15 @@ router.post('/users', requirePermission('users.manage'), asyncRoute(async (req, 
         [created.rows[0].id, req.body.clinicId, org]
       );
     }
-    if (req.body.departmentId) {
-      assertDepartment(req, req.body.departmentId);
+    const departmentIds = Array.isArray(req.body.departmentIds)
+      ? req.body.departmentIds
+      : (req.body.departmentId ? [req.body.departmentId] : []);
+    for (const departmentId of departmentIds) {
+      const found = await client.query(`SELECT id FROM departments WHERE organization_id = $1 AND id = $2`, [org, departmentId]);
+      if (!found.rowCount) throw new HttpError(400, 'Choose a department in this clinic.');
       await client.query(
         `INSERT INTO user_departments (user_id, department_id, organization_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
-        [created.rows[0].id, req.body.departmentId, org]
+        [created.rows[0].id, departmentId, org]
       );
     }
     await audit(client, req, 'user.created', 'users', created.rows[0].id);
@@ -481,18 +657,55 @@ router.post('/users', requirePermission('users.manage'), asyncRoute(async (req, 
 
 router.patch('/users/:id', requirePermission('users.manage'), asyncRoute(async (req, res) => {
   const org = requireOrg(req);
+  if (req.params.id === req.user.id && req.body?.status === 'disabled') throw new HttpError(400, 'You cannot deactivate your own account.');
   if (req.body?.status && !['active', 'disabled'].includes(req.body.status)) throw new HttpError(400, 'Unknown account status.');
-  const { rows } = await q(
+  const saved = await tx(req, async (client) => {
+    if (req.body?.roleId) {
+      const role = await client.query(
+        `SELECT id, key FROM roles WHERE id = $1 AND (organization_id IS NULL OR organization_id = $2)`,
+        [req.body.roleId, org]
+      );
+      if (!role.rowCount || role.rows[0].key === 'super_admin') throw new HttpError(400, 'Choose a valid role.');
+    }
+    const updated = await client.query(
+      `UPDATE users SET status = COALESCE($3, status), role_id = COALESCE($4, role_id), clinic_id = COALESCE($5, clinic_id)
+       WHERE organization_id = $1 AND id = $2 RETURNING id, full_name, status`,
+      [org, req.params.id, req.body?.status || null, req.body?.roleId || null, req.body?.clinicId || null]
+    );
+    if (!updated.rowCount) throw new HttpError(404, 'User not found.');
+    if (Array.isArray(req.body?.departmentIds)) {
+      await client.query(`DELETE FROM user_departments WHERE organization_id = $1 AND user_id = $2`, [org, req.params.id]);
+      for (const departmentId of req.body.departmentIds) {
+        const found = await client.query(`SELECT id FROM departments WHERE organization_id = $1 AND id = $2`, [org, departmentId]);
+        if (!found.rowCount) throw new HttpError(400, 'Choose a department in this clinic.');
+        await client.query(
+          `INSERT INTO user_departments (user_id, department_id, organization_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
+          [req.params.id, departmentId, org]
+        );
+      }
+    }
+    if (req.body?.status === 'disabled') {
+      await client.query(`UPDATE sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`, [req.params.id]);
+    }
+    return updated.rows[0];
+  });
+  res.json({ user: saved });
+}));
+
+router.post('/users/:id/password', requirePermission('users.manage'), asyncRoute(async (req, res) => {
+  const org = requireOrg(req);
+  assertPasswordPolicy(req.body?.password || '');
+  const passwordHash = await hashPassword(req.body.password);
+  const { rowCount } = await q(
     req,
-    `UPDATE users SET status = COALESCE($3, status), role_id = COALESCE($4, role_id), clinic_id = COALESCE($5, clinic_id)
-     WHERE organization_id = $1 AND id = $2 RETURNING id, full_name, status`,
-    [org, req.params.id, req.body?.status || null, req.body?.roleId || null, req.body?.clinicId || null]
+    `UPDATE users SET password_hash = $3, password_changed_at = now() WHERE organization_id = $1 AND id = $2`,
+    [org, req.params.id, passwordHash]
   );
-  if (!rows[0]) throw new HttpError(404, 'User not found.');
-  if (req.body?.status === 'disabled') {
-    await adminQuery(`UPDATE sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`, [req.params.id]);
+  if (!rowCount) throw new HttpError(404, 'User not found.');
+  if (req.params.id !== req.user.id) {
+    await q(req, `UPDATE sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`, [req.params.id]);
   }
-  res.json({ user: rows[0] });
+  res.json({ ok: true });
 }));
 
 router.post('/roles', requirePermission('users.manage'), asyncRoute(async (req, res) => {
@@ -520,28 +733,104 @@ router.post('/roles', requirePermission('users.manage'), asyncRoute(async (req, 
   res.status(201).json({ role });
 }));
 
+router.patch('/roles/:id', requirePermission('users.manage'), asyncRoute(async (req, res) => {
+  const org = requireOrg(req);
+  const keys = Array.isArray(req.body?.permissions) ? req.body.permissions : null;
+  if (!keys) throw new HttpError(400, 'Choose the permissions for this role.');
+  const known = new Set(PERMISSIONS.map(([key]) => key));
+  const role = await tx(req, async (client) => {
+    const current = await client.query(`SELECT * FROM roles WHERE id = $1 AND organization_id = $2`, [req.params.id, org]);
+    if (!current.rowCount) throw new HttpError(404, 'Role not found.');
+    if (current.rows[0].is_system) throw new HttpError(400, 'This role is built in. Create a custom role to choose its permissions.');
+    await client.query(`DELETE FROM role_permissions WHERE role_id = $1`, [req.params.id]);
+    for (const permission of keys) {
+      if (!known.has(permission) || permission.startsWith('platform.')) continue;
+      await client.query(
+        `INSERT INTO role_permissions (role_id, permission_key, organization_id) VALUES ($1,$2,$3)`,
+        [req.params.id, permission, org]
+      );
+    }
+    await audit(client, req, 'role.updated', 'roles', req.params.id);
+    return current.rows[0];
+  });
+  res.json({ role });
+}));
+
+const VISIBLE = `(
+  user_id = $2
+  OR ($3::uuid IS NOT NULL AND patient_id = $3)
+  OR (user_id IS NULL AND patient_id IS NULL AND $4::boolean)
+)`;
+
 router.get('/notifications', requirePermission('notifications.read'), asyncRoute(async (req, res) => {
   const org = req.user.organizationId;
-  if (!org) return res.json({ notifications: [] });
+  if (!org) return res.json({ notifications: [], unread: 0, preferences: await loadPreferences(req).catch(() => ({})) });
+  try {
+    await syncAlerts(req);
+  } catch (error) {
+    console.error('Alert refresh failed.', error.message);
+  }
+  const preferences = await loadPreferences(req);
+  const staff = req.user.roleKey !== 'patient';
   const { rows } = await q(
     req,
-    `SELECT * FROM notifications
-     WHERE organization_id = $1 AND (user_id IS NULL OR user_id = $2 OR ($3::uuid IS NOT NULL AND patient_id = $3) OR $4::boolean)
-     ORDER BY created_at DESC LIMIT 80`,
-    [org, req.user.id, req.user.patientId, req.user.allClinics]
+    `SELECT id, title, body, status, trigger_key, created_at, read_at
+     FROM notifications
+     WHERE organization_id = $1 AND channel = 'in_app' AND ${VISIBLE}
+     ORDER BY (read_at IS NULL) DESC, created_at DESC
+     LIMIT 40`,
+    [org, req.user.id, req.user.patientId, staff]
   );
-  res.json({ notifications: rows });
+  const notifications = rows.filter((row) => allowsTrigger(preferences, row.trigger_key));
+  res.json({
+    notifications,
+    unread: notifications.filter((row) => !row.read_at).length,
+    preferences
+  });
 }));
 
 router.post('/notifications/read', requirePermission('notifications.read'), asyncRoute(async (req, res) => {
+  const staff = req.user.roleKey !== 'patient';
   await q(
     req,
     `UPDATE notifications SET read_at = now(), status = 'read'
-     WHERE organization_id = $1 AND channel = 'in_app' AND read_at IS NULL
-       AND (user_id = $2 OR ($3::uuid IS NOT NULL AND patient_id = $3))`,
-    [req.user.organizationId, req.user.id, req.user.patientId]
+     WHERE organization_id = $1 AND channel = 'in_app' AND read_at IS NULL AND ${VISIBLE}`,
+    [req.user.organizationId, req.user.id, req.user.patientId, staff]
   );
   res.json({ ok: true });
+}));
+
+router.post('/notifications/:id/read', requirePermission('notifications.read'), asyncRoute(async (req, res) => {
+  const staff = req.user.roleKey !== 'patient';
+  const { rowCount } = await q(
+    req,
+    `UPDATE notifications SET read_at = now(), status = 'read'
+     WHERE organization_id = $1 AND id = $5 AND channel = 'in_app' AND ${VISIBLE}`,
+    [req.user.organizationId, req.user.id, req.user.patientId, staff, req.params.id]
+  );
+  if (!rowCount) throw new HttpError(404, 'Notification not found.');
+  res.json({ ok: true });
+}));
+
+router.put('/notification-preferences', requirePermission('notifications.read'), asyncRoute(async (req, res) => {
+  const org = requireOrg(req);
+  const current = await loadPreferences(req);
+  const keys = ['low_stock', 'appointments', 'invoices', 'vendor_payments', 'payroll', 'system_events'];
+  const next = { ...current };
+  for (const key of keys) {
+    if (typeof req.body?.[key] === 'boolean') next[key] = req.body[key];
+  }
+  const { rows } = await q(
+    req,
+    `INSERT INTO notification_preferences (user_id, organization_id, low_stock, appointments, invoices, vendor_payments, payroll, system_events)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+     ON CONFLICT (user_id) DO UPDATE SET
+       low_stock = EXCLUDED.low_stock, appointments = EXCLUDED.appointments, invoices = EXCLUDED.invoices,
+       vendor_payments = EXCLUDED.vendor_payments, payroll = EXCLUDED.payroll, system_events = EXCLUDED.system_events
+     RETURNING low_stock, appointments, invoices, vendor_payments, payroll, system_events`,
+    [req.user.id, org, next.low_stock, next.appointments, next.invoices, next.vendor_payments, next.payroll, next.system_events]
+  );
+  res.json({ preferences: rows[0] });
 }));
 
 router.get('/audit', requirePermission('audit.read'), asyncRoute(async (req, res) => {
@@ -646,5 +935,137 @@ router.post('/webhooks', requirePermission('settings.manage'), asyncRoute(async 
   );
   res.status(201).json({ webhook: rows[0] });
 }));
+
+const CLEAR_TABLES = [
+  'consult_messages', 'journal_lines', 'journal_entries', 'payments', 'invoice_lines', 'claims', 'patient_policies',
+  'lab_order_items', 'lab_orders', 'imaging_orders', 'stock_movements', 'dispenses', 'prescription_items', 'prescriptions',
+  'note_amendments', 'vitals', 'referrals', 'medical_certificates', 'follow_ups', 'treatment_plans', 'encounters',
+  'waiting_list', 'appointments', 'purchase_order_items', 'purchase_orders', 'vendor_payments', 'vendor_bill_lines',
+  'vendor_bills', 'stock_batches', 'invoices', 'payroll_items', 'payroll_runs', 'attendance', 'leave_requests',
+  'notifications', 'emergency_contacts', 'allergies', 'conditions', 'surgeries', 'family_histories', 'patient_documents',
+  'consents', 'patients', 'medicine_interactions', 'medicines', 'medicine_categories'
+];
+
+router.post('/data/clear', requirePermission('settings.manage'), asyncRoute(async (req, res) => {
+  const org = requireOrg(req);
+  const organization = await q(req, `SELECT name FROM organizations WHERE id = $1`, [org]);
+  const name = organization.rows[0]?.name || '';
+  if (String(req.body?.confirm || '') !== name) throw new HttpError(400, `Type ${name} to confirm.`);
+  await tx(req, async (client) => {
+    for (const table of CLEAR_TABLES) {
+      await client.query(`DELETE FROM ${table} WHERE organization_id = $1`, [org]);
+    }
+    await audit(client, req, 'tenant.cleared', 'organizations', org);
+  });
+  res.json({ ok: true });
+}));
+
+router.get('/tax', requireAny('settings.manage', 'accounting.read', 'billing.read'), asyncRoute(async (req, res) => {
+  const org = requireOrg(req);
+  const from = req.query.from || null;
+  const to = req.query.to || null;
+  if (from && to && from > to) throw new HttpError(400, 'The start date is after the end date.');
+  const [codes, output, input, invoices, bills] = await Promise.all([
+    q(req, `SELECT id, code, name, rate::float AS rate, is_default, active FROM tax_codes WHERE organization_id = $1 ORDER BY code`, [org]),
+    q(req, `SELECT COALESCE(SUM(tax), 0)::float AS tax
+            FROM invoices
+            WHERE organization_id = $1 AND status <> 'void'
+              AND ($2::date IS NULL OR (issued_at AT TIME ZONE 'Asia/Muscat')::date >= $2::date)
+              AND ($3::date IS NULL OR (issued_at AT TIME ZONE 'Asia/Muscat')::date <= $3::date)`, [org, from, to]),
+    q(req, `SELECT COALESCE(SUM(tax), 0)::float AS tax
+            FROM vendor_bills
+            WHERE organization_id = $1
+              AND ($2::date IS NULL OR issued_on >= $2::date)
+              AND ($3::date IS NULL OR issued_on <= $3::date)`, [org, from, to]),
+    q(req, `SELECT number, tax::float AS tax, tax_rate::float AS tax_rate, total::float AS total,
+                   to_char((issued_at AT TIME ZONE 'Asia/Muscat')::date, 'YYYY-MM-DD') AS issued_on
+            FROM invoices
+            WHERE organization_id = $1 AND status <> 'void' AND tax > 0
+              AND ($2::date IS NULL OR (issued_at AT TIME ZONE 'Asia/Muscat')::date >= $2::date)
+              AND ($3::date IS NULL OR (issued_at AT TIME ZONE 'Asia/Muscat')::date <= $3::date)
+            ORDER BY issued_at DESC LIMIT 40`, [org, from, to]),
+    q(req, `SELECT number, tax::float AS tax, tax_rate::float AS tax_rate, amount::float AS amount,
+                   to_char(issued_on, 'YYYY-MM-DD') AS issued_on
+            FROM vendor_bills
+            WHERE organization_id = $1 AND tax > 0
+              AND ($2::date IS NULL OR issued_on >= $2::date)
+              AND ($3::date IS NULL OR issued_on <= $3::date)
+            ORDER BY issued_on DESC LIMIT 40`, [org, from, to])
+  ]);
+  const collected = Number(output.rows[0].tax);
+  const purchase = Number(input.rows[0].tax);
+  const net = Math.round((collected - purchase) * 1000) / 1000;
+  res.json({
+    codes: codes.rows,
+    from, to,
+    collected, purchase,
+    payable: net > 0 ? net : 0,
+    receivable: net < 0 ? Math.abs(net) : 0,
+    invoices: invoices.rows,
+    bills: bills.rows
+  });
+}));
+
+router.post('/tax-codes', requirePermission('settings.manage'), asyncRoute(async (req, res) => {
+  const org = requireOrg(req);
+  const code = String(req.body?.code || '').trim().toUpperCase();
+  const name = String(req.body?.name || '').trim();
+  const rate = Number(req.body?.rate);
+  if (!code || !name) throw new HttpError(400, 'A tax code needs a code and a name.');
+  if (!Number.isFinite(rate) || rate < 0 || rate > 100) throw new HttpError(400, 'Tax rate must be between 0 and 100.');
+  const saved = await tx(req, async (client) => {
+    if (req.body?.isDefault) await client.query(`UPDATE tax_codes SET is_default = false WHERE organization_id = $1`, [org]);
+    const created = await client.query(
+      `INSERT INTO tax_codes (organization_id, code, name, rate, is_default) VALUES ($1,$2,$3,$4,$5) RETURNING *`,
+      [org, code, name, rate, Boolean(req.body?.isDefault)]
+    );
+    return created.rows[0];
+  });
+  res.status(201).json({ code: saved });
+}));
+
+router.patch('/tax-codes/:id', requirePermission('settings.manage'), asyncRoute(async (req, res) => {
+  const org = requireOrg(req);
+  const current = await q(req, `SELECT * FROM tax_codes WHERE organization_id = $1 AND id = $2`, [org, req.params.id]);
+  if (!current.rowCount) throw new HttpError(404, 'Tax code not found.');
+  const rate = req.body?.rate == null ? Number(current.rows[0].rate) : Number(req.body.rate);
+  if (!Number.isFinite(rate) || rate < 0 || rate > 100) throw new HttpError(400, 'Tax rate must be between 0 and 100.');
+  const name = String(req.body?.name || current.rows[0].name).trim();
+  const makeDefault = req.body?.isDefault === true;
+  const saved = await tx(req, async (client) => {
+    if (makeDefault) await client.query(`UPDATE tax_codes SET is_default = false WHERE organization_id = $1`, [org]);
+    const updated = await client.query(
+      `UPDATE tax_codes
+       SET name = $3, rate = $4, is_default = CASE WHEN $5 THEN true ELSE is_default END,
+           active = COALESCE($6, active)
+       WHERE organization_id = $1 AND id = $2 RETURNING *`,
+      [org, req.params.id, name, rate, makeDefault, req.body?.active ?? null]
+    );
+    return updated.rows[0];
+  });
+  res.json({ code: saved });
+}));
+
+router.delete('/tax-codes/:id', requirePermission('settings.manage'), asyncRoute(async (req, res) => {
+  const org = requireOrg(req);
+  const { rowCount } = await q(req, `DELETE FROM tax_codes WHERE organization_id = $1 AND id = $2`, [org, req.params.id]);
+  if (!rowCount) throw new HttpError(404, 'Tax code not found.');
+  res.json({ ok: true });
+}));
+
+async function assertDepartmentParent(req, org, clinicId, departmentId, parentId) {
+  if (!parentId) return;
+  if (parentId === departmentId) throw new HttpError(400, 'A department cannot report to itself.');
+  let cursor = parentId;
+  for (let guard = 0; guard < 25; guard += 1) {
+    const { rows } = await q(req, `SELECT id, clinic_id, parent_id FROM departments WHERE organization_id = $1 AND id = $2`, [org, cursor]);
+    if (!rows[0]) throw new HttpError(400, 'Choose a parent department in this clinic.');
+    if (rows[0].clinic_id !== clinicId) throw new HttpError(400, 'The parent department has to be in the same branch.');
+    if (departmentId && rows[0].id === departmentId) throw new HttpError(400, 'A department cannot report to one of its own teams.');
+    if (!rows[0].parent_id) return;
+    cursor = rows[0].parent_id;
+  }
+  throw new HttpError(400, 'That department hierarchy is too deep.');
+}
 
 export default router;
